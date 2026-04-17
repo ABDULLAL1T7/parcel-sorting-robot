@@ -1,0 +1,343 @@
+import cv2
+import os
+import sys
+import time
+import subprocess
+import numpy as np
+import requests
+
+
+os.system('pkill -9 -f gst-launch')
+time.sleep(3)
+
+ROVER_IP = "192.168.4.1"
+qr_detector = cv2.QRCodeDetector()
+
+# ── PID gains ──
+Kp = 0.80
+Ki = 0.001
+Kd = 0.15
+BASE_SPEED = 0.3
+
+integral = 0.0
+prev_error = 0.0
+prev_time = time.time()
+
+
+def send_motor(left, right):
+    try:
+        url = f"http://{ROVER_IP}/js?json=%7B%22T%22:1,%22L%22:{left},%22R%22:{right}%7D"
+        requests.get(url, timeout=0.3)
+    except:
+        pass
+
+
+def stop():
+    send_motor(0, 0)
+
+
+def read_frame():
+    path = '/tmp/frame_live.jpg'
+    try:
+        age = time.time() - os.path.getmtime(path)
+        if age > 1.0:
+            return None
+        frame = cv2.imread(path)
+        return frame
+    except:
+        return None
+
+
+def get_line_info(frame):
+    height, width = frame.shape[:2]
+    y = int(height * 0.75)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, 80, 255, cv2.THRESH_BINARY_INV)
+
+    row = thresh[y, 150:490]
+    indices = np.where(row > 0)[0]
+    if len(indices) < 5:
+        return 0, None
+
+    groups = []
+    start = indices[0]
+    prev = indices[0]
+    for idx in indices[1:]:
+        if idx - prev > 10:
+            groups.append((start, prev, prev - start))
+            start = idx
+        prev = idx
+    groups.append((start, prev, prev - start))
+
+    largest = max(groups, key=lambda g: g[2])
+
+    if largest[2] < 5:
+        return 0, None
+
+    line_width = largest[2]
+    cx = int((largest[0] + largest[1]) / 2) + 150
+    position = (cx - width // 2) / (width // 2)
+    return line_width, position
+
+
+def detect_qr(frame):
+    data, points, _ = qr_detector.detectAndDecode(frame)
+    if data:
+        return data
+    enhanced = cv2.convertScaleAbs(frame, alpha=2.0, beta=30)
+    data, points, _ = qr_detector.detectAndDecode(enhanced)
+    return data if data else None
+
+
+def pid_control(position):
+    global integral, prev_error, prev_time
+    error = position
+    now = time.time()
+    dt = max(now - prev_time, 0.01)
+    prev_time = now
+
+    P = Kp * error
+    integral += error * dt
+    integral = max(-1.0, min(1.0, integral))
+    I = Ki * integral
+    D = Kd * (error - prev_error) / dt
+    prev_error = error
+
+    correction = P + I + D
+    left = max(-0.50, min(0.50, BASE_SPEED + correction))
+    right = max(-0.50, min(0.50, BASE_SPEED - correction))
+    return left, right
+
+
+def reliable_motor(left, right, duration):
+    """Send command twice to ensure delivery, then sleep."""
+    send_motor(left, right)
+    time.sleep(0.05)
+    send_motor(left, right)
+    time.sleep(duration)
+
+
+def reset_pid():
+    global integral, prev_error, prev_time
+    integral = 0.0
+    prev_error = 0.0
+    prev_time = time.time()
+
+
+def align_on_line(zone):
+    print("Rotating back to line...")
+    if "A" in zone.upper():
+
+        send_motor(-0.5, 0.5)
+        send_motor(-0.5, 0.5)
+    else:
+        send_motor(0.5, -0.5)
+        send_motor(0.5, -0.5)
+    time.sleep(10)  # tune this
+    stop()
+    print("Rotation done")
+
+if os.path.exists('/tmp/frame_live.jpg'):
+    os.remove('/tmp/frame_live.jpg')
+
+pipeline = subprocess.Popen(
+    'gst-launch-1.0 qtiqmmfsrc camera=0 ! '
+    '"video/x-raw,format=NV12,width=640,height=480,framerate=30/1" ! '
+    'videoconvert ! videobalance brightness=0.0 contrast=1.0 ! '
+    'jpegenc ! multifilesink location=/tmp/frame_live.jpg max-files=1',
+    shell=True
+)
+time.sleep(4)
+
+
+for retry in range(5):
+    test = cv2.imread('/tmp/frame_live.jpg')
+    if test is not None:
+        break
+    print(f"Waiting for camera... attempt {retry+1}")
+    time.sleep(2)
+
+if test is None:
+    print("ERROR: Camera not producing frames!")
+    print("Try running: pkill -9 -f gst-launch")
+    print("Then wait 3 seconds and run again.")
+    pipeline.terminate()
+    sys.exit(1)
+print(f"Camera OK — frame shape: {test.shape}")
+
+gray = cv2.cvtColor(test, cv2.COLOR_BGR2GRAY)
+_, thresh = cv2.threshold(gray, 80, 255, cv2.THRESH_BINARY_INV)
+y = int(test.shape[0] * 0.75)
+row = thresh[y, 150:490]
+indices = np.where(row > 0)[0]
+print(f"DEBUG: white pixels in ROI row: {len(indices)}")
+
+print("=== PARCEL SORTING ROBOT ===")
+print("Place robot at start. Starting in 3 seconds...")
+time.sleep(3)
+
+cycle = 0
+
+while True:
+    cycle += 1
+    print(f"\n--- CYCLE {cycle} ---")
+
+    STATE = "FOLLOW_LINE"
+    zone = None
+    lost_count = 0
+    reset_pid()
+
+    try:
+        while True:
+            frame = read_frame()
+            if frame is None:
+                print("waiting for frame...")
+                time.sleep(0.1)
+                continue
+
+            if STATE == "FOLLOW_LINE":
+                line_width, position = get_line_info(frame)
+
+                if line_width > 80:
+                    stop()
+                    print(f"T-JUNCTION detected — width:{line_width}px")
+                    STATE = "READ_QR"
+                    time.sleep(0.5)
+                    continue
+
+                if position is not None:
+                    lost_count = 0
+                    left, right = pid_control(position)
+                    send_motor(left, right)
+                    print(f"FOLLOWING | pos:{position:.3f} width:{line_width}px L:{left:.3f} R:{right:.3f}")
+                else:
+                    lost_count += 1
+                    if lost_count > 15:
+                        stop()
+                        print("Line lost — stopped")
+                        break
+                    send_motor(0.16, 0.16)
+
+                time.sleep(0.05)
+
+            elif STATE == "READ_QR":
+                send_motor(0.15, 0.15)
+                time.sleep(0.4)
+                stop()
+                time.sleep(2)
+                print("Scanning QR code...")
+                for attempt in range(15):
+                    frame = read_frame()
+                    if frame is not None:
+                        zone = detect_qr(frame)
+                        if zone:
+                            print(f"QR detected: {zone}")
+                            break
+                        print(f"  Attempt {attempt+1}: not detected")
+                    time.sleep(0.5)
+
+                if zone:
+                    STATE = "PUSH"
+                else:
+                    print("QR not detected — stopping")
+                    stop()
+                    break
+
+            elif STATE == "PUSH":
+                print(f"Zone: {zone} — pushing parcel")
+
+                if "A" in zone.upper():
+                    print("ZONE A — pushing left")
+                    time.sleep(3)
+                    send_motor(0.4, -0.4)
+                    send_motor(0.4, -0.4)
+                    time.sleep(0.3)
+                    send_motor(0.23, 0.23)
+                    send_motor(0.23, 0.23)
+                    time.sleep(1.2)
+                    send_motor(-0.4, 0.5)
+                    send_motor(-0.4, 0.5)
+                    time.sleep(0.9)
+                    send_motor(0.3, 0.3)
+                    send_motor(0.3, 0.3)
+                    time.sleep(1.8)
+                    stop()
+                    print("Parcel pushed to ZONE A")
+
+                elif "B" in zone.upper():
+                    print("ZONE B — pushing right")
+                    time.sleep(3)
+                    send_motor(-0.4, 0.4)
+                    send_motor(-0.4, 0.4)
+                    time.sleep(0.3)
+                    send_motor(0.23, 0.23)
+                    send_motor(0.23, 0.23)
+                    time.sleep(1.2)
+                    send_motor(0.5, -0.4)
+                    send_motor(0.5, -0.4)
+                    time.sleep(0.9)
+                    send_motor(0.3, 0.3)
+                    send_motor(0.3, 0.3)
+                    time.sleep(1.8)
+                    stop()
+                    print("Parcel pushed to ZONE B")
+
+                STATE = "REVERSE"
+
+            elif STATE == "REVERSE":
+                print("Reversing away from parcel...")
+                time.sleep(3)
+
+                send_motor(-0.3, -0.3)
+                send_motor(-0.3, -0.3)
+                time.sleep(2.2)
+                stop()
+                time.sleep(3)
+
+                align_on_line(zone)
+                time.sleep(2)
+
+                print("Following line to next T-junction...")
+                reset_pid()
+                lost_count_rev = 0
+
+                while True:
+                    frame = read_frame()
+                    if frame is None:
+                        time.sleep(0.1)
+                        continue
+
+                    line_width, position = get_line_info(frame)
+
+                    if line_width > 80:
+                        stop()
+                        print("T-junction detected — stopping")
+                        break
+
+                    if position is not None:
+                        lost_count_rev = 0
+                        left, right = pid_control(position)
+                        send_motor(left, right)
+                    else:
+                        lost_count_rev += 1
+                        if lost_count_rev > 20:
+                            stop()
+                            print("Line lost on return — stopped")
+                            break
+                        send_motor(0.10, 0.10)
+
+                    time.sleep(0.05)
+
+                print("Place new parcel — starting next cycle in 5 seconds...")
+                time.sleep(3)
+                break
+
+    except KeyboardInterrupt:
+        stop()
+        pipeline.terminate()
+        print("Stopped by user")
+        sys.exit()
+
+stop()
+pipeline.terminate()
+print("Done")
